@@ -1,0 +1,130 @@
+#cloud-config
+# First-boot setup for the WordPress VM. This replaces the SSH-and-type part of the course lab.
+# Progress:  sudo tail -f /var/log/cloud-init-output.log
+# Finished:  /var/log/wordpress-setup.done exists
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - apache2
+  - mysql-server
+  - php
+  - libapache2-mod-php
+  - php-mysql
+  - php-curl
+  - php-gd
+  - php-mbstring
+  - php-xml
+  - php-zip
+  - php-intl
+  - unattended-upgrades   # automatic security patches
+  - certbot
+  - python3-certbot-apache
+
+write_files:
+  - path: /etc/apache2/sites-available/wordpress.conf
+    permissions: "0644"
+    content: |
+      <VirtualHost *:80>
+          ServerName __FQDN__
+          DocumentRoot /var/www/wordpress
+          <Directory /var/www/wordpress>
+              AllowOverride All
+              Require all granted
+          </Directory>
+          ErrorLog ${APACHE_LOG_DIR}/wordpress-error.log
+          CustomLog ${APACHE_LOG_DIR}/wordpress-access.log combined
+      </VirtualHost>
+
+  - path: /usr/local/sbin/setup-wordpress.sh
+    permissions: "0700"
+    content: |
+      #!/usr/bin/env bash
+      # Installs WordPress with a database password that is generated on the VM.
+      # The password never appears in the template, the deployment history, or Git.
+      set -euo pipefail
+
+      WP_DIR=/var/www/wordpress
+      DB_NAME=wordpress
+      DB_USER=wpuser
+      DB_PASS="$(openssl rand -base64 30 | tr -d '/+=' | cut -c1-32)"
+
+      # 1. Database: local only. MySQL listens on 127.0.0.1 by default and port 3306 is closed in the NSG.
+      mysql <<SQL
+      CREATE DATABASE IF NOT EXISTS ${DB_NAME} DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+      CREATE USER IF NOT EXISTS '${DB_USER}'@'localhost' IDENTIFIED BY '${DB_PASS}';
+      GRANT ALL PRIVILEGES ON ${DB_NAME}.* TO '${DB_USER}'@'localhost';
+      FLUSH PRIVILEGES;
+      SQL
+
+      # 2. WordPress files
+      curl -fsSL https://wordpress.org/latest.tar.gz -o /tmp/wordpress.tar.gz
+      tar -xzf /tmp/wordpress.tar.gz -C /var/www
+      rm /tmp/wordpress.tar.gz
+
+      # 3. wp-config.php with fresh secret keys (8 random values, one per WordPress key/salt)
+      key() { openssl rand -base64 48 | tr -d '\n'; }
+      cat > "${WP_DIR}/wp-config.php" <<PHP
+      <?php
+      define('DB_NAME', '${DB_NAME}');
+      define('DB_USER', '${DB_USER}');
+      define('DB_PASSWORD', '${DB_PASS}');
+      define('DB_HOST', 'localhost');
+      define('DB_CHARSET', 'utf8mb4');
+      define('DB_COLLATE', '');
+
+      define('AUTH_KEY',         '$(key)');
+      define('SECURE_AUTH_KEY',  '$(key)');
+      define('LOGGED_IN_KEY',    '$(key)');
+      define('NONCE_KEY',        '$(key)');
+      define('AUTH_SALT',        '$(key)');
+      define('SECURE_AUTH_SALT', '$(key)');
+      define('LOGGED_IN_SALT',   '$(key)');
+      define('NONCE_SALT',       '$(key)');
+
+      \$table_prefix = 'wp_';
+      define('WP_DEBUG', false);
+      define('FS_METHOD', 'direct');
+      define('DISALLOW_FILE_EDIT', true); // no PHP editing from the admin dashboard
+
+      if ( ! defined('ABSPATH') ) {
+          define('ABSPATH', __DIR__ . '/');
+      }
+      require_once ABSPATH . 'wp-settings.php';
+      PHP
+
+      chown -R www-data:www-data "${WP_DIR}"
+      find "${WP_DIR}" -type d -exec chmod 755 {} \;
+      find "${WP_DIR}" -type f -exec chmod 644 {} \;
+      chmod 640 "${WP_DIR}/wp-config.php"
+
+      # 4. Apache: serve WordPress instead of the default page, hide version banners
+      a2enmod rewrite
+      a2dissite 000-default
+      a2ensite wordpress
+      sed -i 's/^ServerTokens .*/ServerTokens Prod/; s/^ServerSignature .*/ServerSignature Off/' /etc/apache2/conf-available/security.conf
+      systemctl reload apache2
+
+      # 5. HTTPS with a free Let's Encrypt certificate for the VM's Azure DNS name (same as the lab, automated).
+      #    If it fails (for example a rate limit), the site keeps working over HTTP.
+      ENABLE_HTTPS="__ENABLE_HTTPS__"
+      FQDN="__FQDN__"
+      CERT_EMAIL="__CERT_EMAIL__"
+      if [ "${ENABLE_HTTPS,,}" = "true" ]; then   # ,, = lowercase, so "True" also works
+          if [ -n "${CERT_EMAIL}" ]; then email_args=(--email "${CERT_EMAIL}"); else email_args=(--register-unsafely-without-email); fi
+          certbot --apache --non-interactive --agree-tos --redirect -d "${FQDN}" "${email_args[@]}" \
+              || echo "HTTPS setup failed; the site stays on HTTP. Retry later with: sudo certbot --apache -d ${FQDN}"
+      else
+          echo "HTTPS skipped (enableHttps=${ENABLE_HTTPS})"
+      fi
+
+      # 6. Keep the DB password where only root can read it (for backups or troubleshooting)
+      install -m 600 /dev/null /root/wordpress-db.txt
+      printf 'DB_NAME=%s\nDB_USER=%s\nDB_PASS=%s\n' "${DB_NAME}" "${DB_USER}" "${DB_PASS}" > /root/wordpress-db.txt
+
+      date -Is > /var/log/wordpress-setup.done
+      echo "WordPress setup finished"
+
+runcmd:
+  - [bash, /usr/local/sbin/setup-wordpress.sh]

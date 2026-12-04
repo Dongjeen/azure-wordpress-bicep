@@ -1,0 +1,6 @@
+# Never commit keys or deployment parameter files that contain your IP
+*.pem
+*.key
+id_*
+*.parameters.local.json
+.azure/
